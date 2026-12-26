@@ -116,9 +116,14 @@ func (p *Pool[T]) Get(ctx context.Context) (*Element[T], error) {
 
 	p.mu.Lock()
 
+	// 只有需要比较时间时才读取时钟：没有空闲资源时也不用清理。
+	var now time.Time
+	if (p.idleTimeout > 0 && p.idle.count > 0) || (p.maxLifetime > 0 && p.idle.front != nil) {
+		now = time.Now()
+	}
+
 	// 清理空闲链表尾部已过期的资源。
-	if p.idleTimeout > 0 {
-		now := time.Now()
+	if p.idleTimeout > 0 && p.idle.count > 0 {
 		n := p.idle.count
 		for i := 0; i < n && p.idle.back != nil && p.idle.back.updated.Add(p.idleTimeout).Before(now); i++ {
 			elem := p.idle.back
@@ -137,12 +142,8 @@ func (p *Pool[T]) Get(ctx context.Context) (*Element[T], error) {
 		// 复用空闲资源时重置归还标记，允许本次使用结束后再次归还。
 		elem.released = false
 		p.mu.Unlock()
-		if p.TestOnBorrow != nil && elem.updated.IsZero() {
-			// TestOnBorrow 在资源归还之后才被设置时，这里补一次归还时间。
-			elem.updated = time.Now()
-		}
 		if (p.TestOnBorrow == nil || p.TestOnBorrow(elem.resource, elem.updated) == nil) &&
-			(p.maxLifetime == 0 || time.Now().Sub(elem.created) < p.maxLifetime) {
+			(p.maxLifetime == 0 || now.Sub(elem.created) < p.maxLifetime) {
 			return elem, nil
 		}
 		_ = elem.resource.Close()
