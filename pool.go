@@ -118,8 +118,9 @@ func (p *Pool[T]) Get(ctx context.Context) (*Element[T], error) {
 
 	// 清理空闲链表尾部已过期的资源。
 	if p.idleTimeout > 0 {
+		now := time.Now()
 		n := p.idle.count
-		for i := 0; i < n && p.idle.back != nil && p.idle.back.updated.Add(p.idleTimeout).Before(time.Now()); i++ {
+		for i := 0; i < n && p.idle.back != nil && p.idle.back.updated.Add(p.idleTimeout).Before(now); i++ {
 			elem := p.idle.back
 			p.idle.popBack()
 			p.mu.Unlock()
@@ -136,6 +137,10 @@ func (p *Pool[T]) Get(ctx context.Context) (*Element[T], error) {
 		// 复用空闲资源时重置归还标记，允许本次使用结束后再次归还。
 		elem.released = false
 		p.mu.Unlock()
+		if p.TestOnBorrow != nil && elem.updated.IsZero() {
+			// TestOnBorrow 在资源归还之后才被设置时，这里补一次归还时间。
+			elem.updated = time.Now()
+		}
 		if (p.TestOnBorrow == nil || p.TestOnBorrow(elem.resource, elem.updated) == nil) &&
 			(p.maxLifetime == 0 || time.Now().Sub(elem.created) < p.maxLifetime) {
 			return elem, nil
@@ -169,7 +174,12 @@ func (p *Pool[T]) Get(ctx context.Context) (*Element[T], error) {
 		p.mu.Unlock()
 		return nil, err
 	}
-	return &Element[T]{pool: p, resource: resource, created: time.Now()}, nil
+	elem := &Element[T]{pool: p, resource: resource}
+	if p.maxLifetime > 0 {
+		// 只有 maxLifetime 生效时才需要记录创建时间。
+		elem.created = time.Now()
+	}
+	return elem, nil
 }
 
 // ActiveCount 返回池中资源的数量，包含空闲资源和正在使用的资源。
@@ -276,7 +286,10 @@ func (p *Pool[T]) put(elem *Element[T], forceClose bool) error {
 	}
 	elem.released = true
 	if !p.closed && !forceClose {
-		elem.updated = time.Now()
+		if p.idleTimeout > 0 || p.TestOnBorrow != nil {
+			// 只有 idleTimeout 和 TestOnBorrow 会用到归还时间，避免无谓的时钟读取。
+			elem.updated = time.Now()
+		}
 		p.idle.pushFront(elem)
 		if p.idle.count > p.maxIdle {
 			elem = p.idle.back
